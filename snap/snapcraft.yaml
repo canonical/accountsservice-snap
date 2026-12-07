@@ -20,10 +20,11 @@ description: |
   ...), and a snap app's /usr is its BASE rootfs — the desktop-variant
   base carries no adduser/perl (they belong to the consumer), so the
   layouts below serve the snap-staged helpers at the daemon's compiled-in
-  paths inside its namespace. /usr/sbin/chpasswd and /usr/sbin/usermod
-  still resolve from the variant base (chpasswd: the base bakes the
-  1017 extrausers-fallback build; usermod: the archive shadow build is
-  extrausers-aware).
+  paths inside its namespace. /usr/sbin/usermod resolves from the variant
+  base (the archive shadow build is extrausers-aware); /usr/sbin/chpasswd
+  is the snap's validating guard, which execs a chpasswd built at snap
+  build time from the archive shadow source plus the 1017 extrausers
+  fallback patch.
 
 grade: stable
 confinement: strict
@@ -83,11 +84,9 @@ layout:
   # extrausers account in the same authorized call. Bind the validating guard
   # (chpasswd/chpasswd-guard.c) over that path in the daemon's namespace: it
   # accepts exactly one username:$<scheme>$salt$hash record (any modular-crypt scheme), rejects anything else
-  # with exit 2 (the daemon surfaces chpasswd failures), then execs the snap's
-  # byte-identical copy of the base's 1017-patched chpasswd
-  # (usr/sbin/chpasswd.real — the per-arch build of the same patched source;
-  # see the chpasswd-guard part below), so the extrausers fallback chain is
-  # unchanged on every architecture.
+  # with exit 2 (the daemon surfaces chpasswd failures), then execs the
+  # 1017-patched chpasswd built from source in the chpasswd-guard part below.
+  # The hash reaches chpasswd on stdin, never in argv.
   # No policy change needed: the fork's slot rule `/{,usr/}sbin/chpasswd ixr`
   # covers the guard exec (AppArmor mediates on the namespace path), and the
   # base template's exec grant on the snap's own install dir covers
@@ -217,66 +216,70 @@ parts:
     plugin: nil
     source: chpasswd
     build-packages:
+      - build-essential
+      - debhelper
+      - dpkg-dev
+      - fakeroot
       - gcc
       - libc6-dev
+    override-pull: |
+      craftctl default
+      # chpasswd.real is built from the archive shadow source at snap
+      # build time; enable deb-src so `apt-get source` works in the build
+      # instance (resolute uses deb822 sources; handle the classic layout
+      # too).
+      sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/*.sources || true
+      if [ -f /etc/apt/sources.list ] && ! grep -q '^deb-src' /etc/apt/sources.list; then
+        sed -n 's/^deb /deb-src /p' /etc/apt/sources.list >> /etc/apt/sources.list
+      fi
+      apt-get update
     override-build: |
-      # chpasswd.real must be the fat base's 1017 extrausers-fallback chpasswd
-      # (the same binary the variant rootfs bakes at
-      # variants/desktop/static/usr/sbin/chpasswd); refuse to pack anything
-      # else — a stock chpasswd would break SetPassword on the RO base.
+      craftctl default
+      set -e
+      # Build the 1017 extrausers-fallback chpasswd from the archive
+      # shadow source instead of checking an ELF into git. The patch is
+      # text, reviewed, and tracked at
+      # chpasswd/1017_extrausers_chpasswd.patch; the source tracks the
+      # resolute archive version on purpose. If the archive updates and
+      # the patch stops applying, this fails at the `patch` step and 1017
+      # needs re-porting.
       #
-      # The 1017 patch is arch-independent C (chpasswd.c: on failure to lock
-      # /etc/passwd — read-only on the image — fall back to the
-      # /var/lib/extrausers/{passwd,shadow} db when it exists), but the ELF
-      # is arch-specific, so each architecture ships its own build of the
-      # same patched source:
-      # - amd64: the ucd-ppa passwd_4.17.4-2ubuntu3+ucd1 deb output (the
-      #   byte-identical fat-chain binary, md5 91b60d39a7ff16ce2fa2a34da7440ff6).
-      # - arm64: cross-built from the same ucd-ppa source tree (resolute
-      #   shadow 4.17.4 + the debian patch series + 1017) with
-      #   aarch64-linux-gnu-gcc against resolute arm64 debs, configured with
-      #   the deb's flags (--with-libpam --with-yescrypt --with-audit
-      #   --with-selinux ...), LTO + dpkg-buildflags, --as-needed-symbol
-      #   resolution matching the deb (arc4random_buf/reallocarray from
-      #   glibc >= 2.36, NOT libbsd — libbsd is not in the runtime base).
-      #   Verified end-to-end under qemu-user: /etc lock failure (RO base)
-      #   -> 1017 fallback -> password written to
-      #   /var/lib/extrausers/shadow, /etc/shadow untouched.
-      #   md5 c459c70501c6e2e403491f2f48d7dfb3.
-      arch="$(dpkg --print-architecture)"
-      case "$arch" in
-        amd64)
-          expected=91b60d39a7ff16ce2fa2a34da7440ff6
-          real="chpasswd.real"
-          ;;
-        arm64)
-          expected=c459c70501c6e2e403491f2f48d7dfb3
-          real="chpasswd.real-arm64"
-          ;;
-        *)
-          echo "unsupported build architecture: $arch" >&2
-          exit 1
-          ;;
-      esac
-      actual="$(md5sum "${CRAFT_PROJECT_DIR}/chpasswd/$real" | cut -d' ' -f1)"
-      if [ "$actual" != "$expected" ]; then
-        echo "$real md5 $actual != expected $expected" \
-             "(1017-patched chpasswd required for $arch)" >&2
+      # The 1017 patch is needed only because the archive chpasswd has no
+      # extrausers support: it falls back to /var/lib/extrausers when
+      # /etc/passwd cannot be locked, which is true inside this strict
+      # snap (the base's /etc is read-only). The daemon's SetPassword
+      # path is `chpasswd -e` with the hash on stdin, so the hash never
+      # appears in argv. Do not replace this with `usermod -p`: that
+      # reintroduces CVE-2012-6655 (the encrypted password visible in
+      # /proc/<pid>/cmdline), which is why accountsservice upstream
+      # replaced usermod -p with chpasswd -e in 23.11.69.
+      apt-get source shadow
+      shadow_src="$(find . -maxdepth 1 -type d -name 'shadow-*' | head -1)"
+      if [ -z "$shadow_src" ]; then
+        echo "apt-get source shadow produced no source tree" >&2
         exit 1
       fi
+      apt-get build-dep -y "./${shadow_src}"
+      patch -d "$shadow_src" -p1 \
+        < "${CRAFT_PROJECT_DIR}/chpasswd/1017_extrausers_chpasswd.patch"
+      (cd "$shadow_src" && \
+        DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -d -b -us -uc \
+          -j"$(nproc)" -tc -a"$(dpkg --print-architecture)")
+      workdir="$(mktemp -d)"
+      dpkg-deb -x passwd_*.deb "$workdir"
       mkdir -p "${CRAFT_PART_INSTALL}/usr/sbin"
+      install -Dm755 "$workdir/usr/sbin/chpasswd" \
+        "${CRAFT_PART_INSTALL}/usr/sbin/chpasswd.real"
+      rm -rf "$workdir"
+      # The guard stays: it validates the daemon's single-record input
+      # and execs chpasswd.real with the original argv (stdin record).
       cc -O2 -Wall -Wextra \
         -o "${CRAFT_PART_INSTALL}/usr/sbin/chpasswd" \
         "${CRAFT_PROJECT_DIR}/chpasswd/chpasswd-guard.c"
-      install -Dm755 "${CRAFT_PROJECT_DIR}/chpasswd/$real" \
-        "${CRAFT_PART_INSTALL}/usr/sbin/chpasswd.real"
-      # Smoke-run the vendored chpasswd.real inside the build instance: it
-      # must execute natively on this architecture against the core26
-      # build-base's runtime (the same resolute glibc/libpam/libaudit/
-      # libselinux/libcrypt closure the desktop-variant rootfs serves at
-      # runtime). An arch or closure mismatch fails the build loudly here
-      # instead of as a broken SetPassword on the image. (It cannot run on
-      # the CI runner host: the hosted arm64 runner is 24.04 and its older
-      # glibc lacks the GLIBC_2.43 symbol versions the resolute build
-      # requires — same requirement the amd64 deb binary carries.)
+      # Smoke-run the built chpasswd.real inside the build instance: it
+      # must execute natively against the core26 build-base's runtime (the
+      # same resolute glibc/libpam/libaudit/libselinux/libcrypt closure
+      # the desktop-variant rootfs serves at runtime). An arch or closure
+      # mismatch fails the build loudly here instead of as a broken
+      # SetPassword on the image.
       "${CRAFT_PART_INSTALL}/usr/sbin/chpasswd.real" --help >/dev/null

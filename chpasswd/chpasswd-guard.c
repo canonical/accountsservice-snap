@@ -13,14 +13,15 @@
  *   argv:  <this program> -e
  *   stdin: exactly one "username:$<scheme>$salt$hash\n" record (any modular-crypt scheme: $6$ $y$ $5$ $1$ $2b$ $argon2id$...), newline-terminated.
  *
- * The guard reads stdin and validates the input against
- *   ^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,31}:\$6\$[A-Za-z0-9./]+\$[A-Za-z0-9./]+\n$
- * (single record, no CR/LF anywhere but the terminator, valid SHA-512 crypt
- * shape). On success it execs the REAL chpasswd ($SNAP/usr/sbin/chpasswd.real,
- * the byte-identical copy of the fat base's 1017 extrausers-fallback build)
- * with the original argv and re-feeds the unchanged input, propagating the
- * child's exit status. Anything else is rejected with a message on stderr and
- * exit 2; the daemon surfaces chpasswd failures to the D-Bus caller.
+ * The guard reads stdin and validates that it is exactly one record of the
+ * shape username:$<scheme>$salt$hash (any modular-crypt scheme: $6$ $y$ $5$
+ * $1$ $2b$ $argon2id$...), newline-terminated, with no CR and no embedded
+ * newline. On success it execs the REAL chpasswd
+ * ($SNAP/usr/sbin/chpasswd.real, built from the archive shadow source plus
+ * the 1017 extrausers fallback patch) with the original argv and re-feeds
+ * the unchanged input, propagating the child's exit status. Anything else is
+ * rejected with a message on stderr and exit 2; the daemon surfaces
+ * chpasswd failures to the D-Bus caller.
  * Rejection messages deliberately do not echo the input (crypt material).
  */
 

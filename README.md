@@ -45,11 +45,11 @@ dependencies belong to the consumer and are staged as proper archive debs:
   missing mountpoints, including files, over the read-only base).
   Paths stay identical to what the fork's slot policy grants, so no
   snapd policy change was needed.
-- `usermod` and `chpasswd` still resolve from the variant base: the base
-  bakes the 1017 extrausers-fallback chpasswd (also mirrored in-snap as
-  the guarded `chpasswd.real`), and the archive usermod is
+- `usermod` resolves from the variant base: the archive build is
   extrausers-aware (it edits `/var/lib/extrausers/{passwd,group}` for
-  extrausers users).
+  extrausers users). `chpasswd` is not taken from the base: the snap
+  builds the 1017-patched binary at snap build time (see the guard
+  section below).
 
 ## SetPassword chpasswd guard
 
@@ -71,24 +71,22 @@ snap ships a validating shim:
   with exit 2 and a message on stderr; the daemon surfaces chpasswd
   failures to the D-Bus caller. Valid input is re-fed to the real chpasswd
   unchanged with the original argv and the child's exit status propagated.
-- The real chpasswd ships as `usr/sbin/chpasswd.real`: a copy of the
-  1017 extrausers-fallback build (the same file the variant rootfs bakes;
-  per-arch md5 checked at build time). This preserves the proven SetPassword
-  chain (`chpasswd -e` → /etc lock failure on the RO base → 1017 fallback →
-  writes `/var/lib/extrausers/shadow`), because the layout shadows the base's
-  `/usr/sbin/chpasswd` inside the namespace. Per-arch builds of the same
-  patched source:
-  - amd64: the ucd-ppa `passwd_4.17.4-2ubuntu3+ucd1` deb output
-    (`chpasswd/chpasswd.real`).
-  - arm64: cross-built from the same ucd-ppa source tree (resolute shadow
-    4.17.4 + debian patch series + `1017_extrausers_chpasswd.patch`) with
-    `aarch64-linux-gnu-gcc` against resolute arm64 debs, configured with the
-    deb's own flags and LTO/hardening; symbol resolution matches the deb
-    (arc4random_buf/reallocarray from glibc, libbsd dropped) so the runtime
-    closure is identical (`libpam/libaudit/libselinux/libcrypt/libc`).
-    Verified end-to-end under qemu-user: RO-base lock failure → fallback →
-    hash written to `/var/lib/extrausers/shadow`, `/etc/shadow` untouched.
-    (`chpasswd/chpasswd.real-arm64`.)
+- The real chpasswd ships as `usr/sbin/chpasswd.real`: the 1017
+  extrausers-fallback binary, built at snap build time from the archive
+  shadow source (native per architecture; no ELF is checked into git).
+  The patch is `chpasswd/1017_extrausers_chpasswd.patch`. This preserves
+  the proven SetPassword chain (`chpasswd -e` → /etc lock failure on the
+  RO base → 1017 fallback → writes `/var/lib/extrausers/shadow`),
+  because the layout shadows the base's `/usr/sbin/chpasswd` inside the
+  namespace. The first source build reproduced the previously vendored
+  amd64 binary byte-for-byte (md5
+  `91b60d39a7ff16ce2fa2a34da7440ff6`), so the runtime behaviour is
+  unchanged.
+- The hash stays on stdin: do not replace the exec target with
+  `usermod -p`. accountsservice upstream replaced `usermod -p` with
+  `chpasswd -e` in 23.11.69 because `-p` exposes the encrypted password
+  in `/proc/<pid>/cmdline` (CVE-2012-6655); see
+  `issues/20261108-investigate-accountsservice-security-issue.md`.
 - No snapd policy change was needed: the fork's slot rule
   `/{,usr/}sbin/chpasswd ixr` matches the guard's namespace exec path, and
   the base template's exec grant on the snap's own install directory
