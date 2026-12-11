@@ -50,8 +50,24 @@ fi
 tmp="$(mktemp -d ./snap-patch-tmp.XXXXXX)"
 unsquashfs -d "$tmp/squashfs-root" -f "$built" >/dev/null
 sed -i 's/^base: core26$/base: core26-desktop/' "$tmp/squashfs-root/meta/snap.yaml"
-mksquashfs "$tmp/squashfs-root" "$built" -noappend -comp xz -no-progress -xattrs
+# The re-pack runs as the unprivileged build user: unsquashfs cannot
+# restore the archive's root ownership, so without -all-root every entry
+# would be stored as the build user's uid/gid (1001:1001 on GitHub
+# runners) and the store review rejects the snap ("unusual uid/gid").
+mksquashfs "$tmp/squashfs-root" "$built" -noappend -comp xz -no-progress -xattrs -all-root
 rm -rf "$tmp"
+
+# The store requires every entry to be root-owned; assert it here rather
+# than discovering it at upload time.
+nonroot="$(unsquashfs -lln "$built" | awk '
+    $2 != "0/0" { n++; if (n <= 20) print }
+    END { if (n > 20) printf "... and %d more\n", n - 20 }
+')"
+if [ -n "$nonroot" ]; then
+    echo "packed snap contains non-root-owned entries:" >&2
+    printf '%s\n' "$nonroot" >&2
+    exit 1
+fi
 
 # The published asset is arch-suffixed ("" / "-arm64") because both legs
 # share the rolling desktop-26-latest release. Derive it from the packed
